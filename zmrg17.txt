@@ -1,0 +1,80 @@
+REPORT zmrg17.
+
+" Author: Manuel Rentero
+" Caller program: Call zmrg16 program
+" via job and user WF-BATCH to bypass auth.
+
+DATA: jobname  TYPE tbtcjob-jobname,
+      jobcount TYPE tbtcjob-jobcount.
+
+DATA r_data TYPE REF TO data.
+
+DATA:
+  component_table     TYPE cl_abap_structdescr=>component_table,
+  component_str       LIKE LINE OF component_table,
+  o_struct_descriptor TYPE REF TO cl_abap_structdescr,
+  o_table_descriptor  TYPE REF TO cl_abap_tabledescr.
+
+FIELD-SYMBOLS <fs> TYPE ANY TABLE.
+
+jobname = |QUERY_{ sy-uname }_{ sy-datum }_{ sy-uzeit }|.
+DATA(uuid) = cl_system_uuid=>if_system_uuid_static~create_uuid_c32( ).
+
+CALL FUNCTION 'JOB_OPEN'
+  EXPORTING
+    jobname  = jobname
+  IMPORTING
+    jobcount = jobcount.
+
+IF sy-subrc = 0.
+  SUBMIT zmrg16
+  USING SELECTION-SET 'MRG'
+  WITH uuid = uuid
+    USER 'WF-BATCH'
+    VIA JOB jobname NUMBER jobcount
+    AND RETURN.
+
+
+  CALL FUNCTION 'JOB_CLOSE'
+    EXPORTING
+      jobcount  = jobcount
+      jobname   = jobname
+      strtimmed = 'X'.
+ENDIF.
+
+WAIT UP TO '0.5' SECONDS.
+
+" Retrieve query data and field catalog
+
+SELECT * FROM zmrg_tab_query_d WHERE uuid EQ @uuid INTO TABLE @DATA(query_data_tab).
+
+SELECT * FROM zmrg_tab_comp_ty WHERE uuid EQ @uuid INTO TABLE @DATA(query_meta_info_tab).
+
+LOOP AT query_meta_info_tab ASSIGNING FIELD-SYMBOL(<meta>).
+  data(adjusted_length) = <meta>-length  / 2.
+  /clmdv/cl_elemdescr_nw7=>get_by_kind( EXPORTING
+                                        iv_type_kind = <meta>-type_kind
+                                        iv_length    = adjusted_length
+                                        iv_decimals  = CONV #( <meta>-decimals )
+                                        IMPORTING
+                                        eo_datadescr = DATA(o_dyn_data_descriptor) ).
+
+  component_table = VALUE #( BASE component_table ( name = replace( val = <meta>-col_name regex = `-` with = `_` )
+                                                    type = o_dyn_data_descriptor ) ).
+ENDLOOP.
+
+o_struct_descriptor = cl_abap_structdescr=>create( component_table ).
+o_table_descriptor  = cl_abap_tabledescr=>create( o_struct_descriptor ).
+
+CREATE DATA r_data TYPE HANDLE o_table_descriptor.
+ASSIGN r_data->* TO <fs>.
+
+" Deserialize table
+DATA(serialized_table) = query_data_tab[ 1 ]-blob.
+
+
+CALL TRANSFORMATION id
+SOURCE XML serialized_table
+RESULT query_table = <fs>.
+
+WRITE 'a'.

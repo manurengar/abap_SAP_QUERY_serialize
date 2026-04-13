@@ -1,0 +1,153 @@
+REPORT zmrg16.
+
+" Author: Manuel Rentero
+" Source program: called by zmrg17.
+" Execute dynamically a sap query
+" and store its results to bypass authorizations
+
+" Types def
+TYPES: BEGIN OF ty_comp_data_types,
+         uuid         TYPE sysuuid_c32,
+         seqn         TYPE seqn,
+         col_name     TYPE char25,
+         data_element TYPE dataelem,
+         type_kind    TYPE char01,
+         length       TYPE zmrg_int,
+         decimals     TYPE zmrg_int,
+       END OF ty_comp_data_types,
+       ty_comp_data_tab TYPE SORTED TABLE OF ty_comp_data_types WITH UNIQUE KEY uuid seqn.
+
+TYPES ty_serialized_str TYPE zmrg_tab_query_d.
+
+" Global data
+DATA:
+  r_data              TYPE REF TO data,
+  o_table_descriptor  TYPE REF TO cl_abap_tabledescr,
+  comp_data_tab       TYPE ty_comp_data_tab,
+  o_struct_descriptor TYPE REF TO cl_abap_structdescr,
+  serialized_table    TYPE xstring.
+
+
+DATA r_mapped_data TYPE REF TO data.
+
+DATA:
+  component_table     TYPE cl_abap_structdescr=>component_table.
+
+FIELD-SYMBOLS:
+  <fs>     TYPE ANY TABLE,
+  <mapped> TYPE ANY TABLE..
+
+" Sel screen
+PARAMETERS:
+  uuid    TYPE sysuuid_c32 NO-DISPLAY,
+  p_query TYPE esequeryname,
+  p_vari  TYPE selset.
+
+START-OF-SELECTION.
+
+  cl_salv_bs_runtime_info=>set(
+  EXPORTING
+    display = abap_false
+    metadata = abap_false
+    data = abap_true ).
+
+  SUBMIT (p_query)
+  USING SELECTION-SET p_vari
+  AND RETURN.
+
+  TRY.
+      cl_salv_bs_runtime_info=>get_data_ref( IMPORTING r_data = r_data ).
+      IF r_data IS BOUND.
+        ASSIGN r_data->* TO <fs>.
+      ENDIF.
+    CATCH cx_salv_bs_sc_runtime_info.
+  ENDTRY.
+
+  DATA(o_type_descr) = cl_abap_typedescr=>describe_by_data( <fs> ).
+
+  CHECK o_type_descr->kind EQ cl_abap_typedescr=>kind_table.
+
+  o_table_descriptor = CAST #( o_type_descr ).
+  DATA(o_str_descriptor) = CAST cl_abap_structdescr( o_table_descriptor->get_table_line_type( ) ).
+  DATA(components_of_table) = o_str_descriptor->get_components( ).
+
+  " Store table metainformation
+  DATA(seqn) = CONV seqn( 0 ).
+
+  LOOP AT components_of_table ASSIGNING FIELD-SYMBOL(<component>).
+    DATA(o_comp_type) = CAST cl_abap_elemdescr( <component>-type ).
+    DATA(data_element) = o_comp_type->get_relative_name( ).
+
+    " When data_element is empty we need to rely on primitive types
+    comp_data_tab = VALUE #( BASE comp_data_tab ( uuid         = uuid
+                                                  seqn         = seqn
+                                                  col_name     = <component>-name
+                                                  data_element = data_element
+                                                  type_kind    = o_comp_type->type_kind
+                                                  length       = o_comp_type->length
+                                                  decimals     = o_comp_type->decimals ) ).
+
+    seqn = seqn + 1.
+  ENDLOOP.
+
+  " Some table components hold the char '-' which is incompatible
+  " with the FW for generating dynamically the table type, thus
+  " we need to remap fields deleting that char
+
+  LOOP AT comp_data_tab ASSIGNING FIELD-SYMBOL(<meta>).
+    data(adjusted_length) = <meta>-length / 2.
+    /clmdv/cl_elemdescr_nw7=>get_by_kind( EXPORTING
+                                          iv_type_kind = <meta>-type_kind
+                                          iv_length    = adjusted_length
+                                          iv_decimals  = CONV #( <meta>-decimals )
+                                          IMPORTING
+                                          eo_datadescr = DATA(o_dyn_data_descriptor) ).
+
+    component_table = VALUE #( BASE component_table ( name = replace( val = <meta>-col_name regex = `-` with = `_` )
+                                                      type = o_dyn_data_descriptor ) ).
+  ENDLOOP.
+
+  o_struct_descriptor = cl_abap_structdescr=>create( component_table ).
+  o_table_descriptor  = cl_abap_tabledescr=>create( o_struct_descriptor ).
+
+  " get the number of columns the table has
+  DATA(number_of_components) = lines( o_str_descriptor->components ).
+
+  CREATE DATA r_mapped_data TYPE HANDLE o_table_descriptor.
+  ASSIGN r_mapped_data->* TO <mapped>.
+
+  " Dynamically map the data for each data row coming from the SAP Query
+  LOOP AT <fs> ASSIGNING FIELD-SYMBOL(<sap_query_row>).
+    INSERT INITIAL LINE INTO TABLE <mapped> ASSIGNING FIELD-SYMBOL(<mapped_sap_query_row>).
+
+    DO number_of_components TIMES.
+      " Read component from source Query (not mapped)
+      ASSIGN COMPONENT sy-index OF STRUCTURE <sap_query_row> TO FIELD-SYMBOL(<not_mapped_row>).
+
+      " Read component from target mapping table
+      ASSIGN COMPONENT sy-index OF STRUCTURE <mapped_sap_query_row> TO FIELD-SYMBOL(<mapped_row>).
+
+      <mapped_row> = <not_mapped_row>.
+    ENDDO.
+  ENDLOOP.
+
+  """""
+  IF lines( comp_data_tab ) GE 1.
+    INSERT zmrg_tab_comp_ty FROM TABLE comp_data_tab.
+  ENDIF.
+
+  " Serialize query data table to binary
+  IF <fs> IS ASSIGNED.
+    CALL TRANSFORMATION id
+    SOURCE query_table = <mapped>
+    RESULT XML serialized_table.
+  ENDIF.
+
+  IF serialized_table IS NOT INITIAL.
+    DATA(serialized_query_data) = VALUE ty_serialized_str(  uuid = uuid
+                                                            blob = serialized_table ).
+
+    INSERT zmrg_tab_query_d FROM serialized_query_data.
+  ENDIF.
+
+  COMMIT WORK.
